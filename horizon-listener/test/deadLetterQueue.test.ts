@@ -16,6 +16,8 @@ import {
 import * as fs from 'fs';
 import * as path from 'path';
 
+const noopLogger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} };
+
 type MockRawContractEvent = {
   id: string;
   contractId: string;
@@ -148,7 +150,7 @@ describe('FileDeadLetterQueue', () => {
     }
 
     const filePath = path.join(tmpDir, `dlq-${Date.now()}.jsonl`);
-    dlq = new FileDeadLetterQueue(filePath);
+    dlq = new FileDeadLetterQueue(filePath, {}, noopLogger);
   });
 
   afterEach(() => {
@@ -206,7 +208,7 @@ describe('FileDeadLetterQueue', () => {
     await dlq.enqueue(event2, new Error('fail'));
 
     // Create a new instance pointing to the same file
-    const dlq2 = new FileDeadLetterQueue(dlq.getFilePath());
+    const dlq2 = new FileDeadLetterQueue(dlq.getFilePath(), {}, noopLogger);
 
     const stored = dlq2.getAll();
     expect(stored).toHaveLength(2);
@@ -230,7 +232,10 @@ describe('FileDeadLetterQueue', () => {
 
     // Verify file is updated
     const content = fs.readFileSync(dlq.getFilePath(), 'utf-8');
-    const lines = content.trim().split('\n').filter((l) => l);
+    const lines = content
+      .trim()
+      .split('\n')
+      .filter((l) => l);
     expect(lines).toHaveLength(1);
   });
 
@@ -273,6 +278,74 @@ describe('FileDeadLetterQueue', () => {
     expect(filePath).toBeTruthy();
     expect(fs.existsSync(filePath)).toBe(true);
   });
+
+  it('tolerates a truncated last line and loads the valid preceding lines', () => {
+    // Write two valid lines followed by a truncated (partial) JSON line,
+    // simulating an unclean shutdown mid-write.
+    const event1 = { id: 'evt-1', contractId: 'C1', ledger: 1, topic: ['t1'], value: {} };
+    const event2 = { id: 'evt-2', contractId: 'C2', ledger: 2, topic: ['t2'], value: {} };
+    const validLine1 = JSON.stringify({
+      event: event1,
+      error: { message: 'e' },
+      timestamp: new Date().toISOString(),
+    });
+    const validLine2 = JSON.stringify({
+      event: event2,
+      error: { message: 'e' },
+      timestamp: new Date().toISOString(),
+    });
+    const truncatedLine = '{"event":{"id":"evt-3","contractId":"C3"'; // partial JSON
+
+    const filePath = path.join(tmpDir, `dlq-corrupt-${Date.now()}.jsonl`);
+    fs.writeFileSync(filePath, `${validLine1}\n${validLine2}\n${truncatedLine}\n`);
+
+    const warnMessages: string[] = [];
+    const spyLogger = {
+      ...noopLogger,
+      warn: (...args: unknown[]) => {
+        warnMessages.push(String(args[0]));
+      },
+    };
+
+    const loaded = new FileDeadLetterQueue(filePath, {}, spyLogger);
+    const stored = loaded.getAll();
+
+    // Valid lines are loaded; the truncated line is skipped.
+    expect(stored).toHaveLength(2);
+    expect(stored[0].event.id).toBe('evt-1');
+    expect(stored[1].event.id).toBe('evt-2');
+
+    // A warning is emitted for the corrupt line.
+    expect(warnMessages).toHaveLength(1);
+    expect(warnMessages[0]).toContain('evt-3');
+  });
+
+  it('writes corrupt lines to a .corrupt sidecar file', () => {
+    const truncatedLine = '{"event":{"id":"evt-bad"';
+    const filePath = path.join(tmpDir, `dlq-sidecar-${Date.now()}.jsonl`);
+    fs.writeFileSync(filePath, `${truncatedLine}\n`);
+
+    new FileDeadLetterQueue(filePath, {}, noopLogger);
+
+    const corruptPath = `${filePath}.corrupt`;
+    expect(fs.existsSync(corruptPath)).toBe(true);
+    const corruptContent = fs.readFileSync(corruptPath, 'utf-8');
+    expect(corruptContent).toContain('evt-bad');
+  });
+
+  it('uses an atomic temp-then-rename write so a crash leaves the file intact', async () => {
+    // After enqueue, neither a .tmp file nor partial content should remain.
+    const event = { id: 'evt-1', contractId: 'C1', ledger: 1, topic: ['t1'], value: {} };
+    await dlq.enqueue(event, new Error('fail'));
+
+    const tmpPath = `${dlq.getFilePath()}.tmp`;
+    expect(fs.existsSync(tmpPath)).toBe(false);
+
+    // The main file must still be valid JSONL.
+    const content = fs.readFileSync(dlq.getFilePath(), 'utf-8');
+    const lines = content.trim().split('\n').filter(Boolean);
+    expect(() => lines.forEach((l) => JSON.parse(l))).not.toThrow();
+  });
 });
 
 describe('DeadLetterQueue integration with onEventFailure', () => {
@@ -301,7 +374,7 @@ describe('DeadLetterQueue integration with onEventFailure', () => {
     }
 
     const filePath = path.join(tmpDir, `dlq-replay-${Date.now()}.jsonl`);
-    const dlq = new FileDeadLetterQueue(filePath);
+    const dlq = new FileDeadLetterQueue(filePath, {}, noopLogger);
 
     try {
       const event1 = { id: 'evt-1', contractId: 'C1', ledger: 1, topic: ['t1'], value: {} };

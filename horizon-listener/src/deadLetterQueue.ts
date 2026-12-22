@@ -5,6 +5,7 @@
 
 import * as fs from 'fs';
 import * as path from 'path';
+import { consoleLogger, type Logger } from '@compliance-adapters/logger';
 import type { RawContractEvent } from './eventSource';
 
 /** A failed event captured together with the error that caused the failure. */
@@ -140,6 +141,11 @@ export class InMemoryDeadLetterQueue implements DeadLetterQueue {
  * they survive restarts. All disk writes are synchronous, so concurrent
  * `enqueue` calls cannot interleave or lose data.
  *
+ * Corrupt lines (e.g. from an unclean shutdown mid-write) are skipped with a
+ * `warn` log and appended to a `<filePath>.corrupt` sidecar file so they can
+ * be inspected without blocking startup.  Writes use a temporary file that is
+ * renamed into place so a crash during a write never leaves a partial file.
+ *
  * @example
  * ```ts
  * const dlq = new FileDeadLetterQueue('./data/dead-letters.jsonl');
@@ -148,18 +154,36 @@ export class InMemoryDeadLetterQueue implements DeadLetterQueue {
  * ```
  */
 export class FileDeadLetterQueue extends InMemoryDeadLetterQueue {
+  private readonly logger: Logger;
+
   constructor(
     private readonly filePath: string,
     limits: DeadLetterQueueLimits = {},
+    logger: Logger = consoleLogger,
   ) {
     super(limits);
+    this.logger = logger;
     fs.mkdirSync(path.dirname(filePath), { recursive: true });
     if (fs.existsSync(filePath)) {
+      const corruptLines: string[] = [];
       this.entries = fs
         .readFileSync(filePath, 'utf-8')
         .split('\n')
         .filter((line) => line.trim())
-        .map((line) => JSON.parse(line) as DeadLetterEvent);
+        .flatMap((line) => {
+          try {
+            return [JSON.parse(line) as DeadLetterEvent];
+          } catch {
+            this.logger.warn(
+              `[FileDeadLetterQueue] Skipping corrupt line in ${filePath}: ${line.slice(0, 120)}`,
+            );
+            corruptLines.push(line);
+            return [];
+          }
+        });
+      if (corruptLines.length > 0) {
+        fs.appendFileSync(`${filePath}.corrupt`, corruptLines.map((l) => l + '\n').join(''));
+      }
     } else {
       fs.writeFileSync(filePath, '');
     }
@@ -191,11 +215,15 @@ export class FileDeadLetterQueue extends InMemoryDeadLetterQueue {
     this.persist();
   }
 
+  /**
+   * Writes to a sibling temp file then renames it into place.  A rename is
+   * atomic on POSIX file systems, so a crash mid-write leaves the previous
+   * file intact rather than a partial one.
+   */
   private persist(): void {
-    fs.writeFileSync(
-      this.filePath,
-      this.entries.map((entry) => JSON.stringify(entry) + '\n').join(''),
-    );
+    const tmp = `${this.filePath}.tmp`;
+    fs.writeFileSync(tmp, this.entries.map((entry) => JSON.stringify(entry) + '\n').join(''));
+    fs.renameSync(tmp, this.filePath);
   }
 }
 
