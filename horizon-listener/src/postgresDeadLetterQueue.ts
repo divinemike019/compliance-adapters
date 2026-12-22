@@ -39,6 +39,31 @@ function isIdentifier(value: string): boolean {
   return /^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?$/.test(value);
 }
 
+/**
+ * Split an optional `schema.table` string into its parts and return
+ * pre-quoted SQL fragments:
+ *
+ * - `qualifiedTable` — the full `"schema"."table"` (or just `"table"`) used
+ *   in DDL and DML statements.
+ * - `indexName` — an unquoted bare identifier built from the table part only,
+ *   safe to use as a `CREATE INDEX` name without a dot.
+ */
+function parseTableName(raw: string): { qualifiedTable: string; indexName: string } {
+  const dot = raw.indexOf('.');
+  if (dot === -1) {
+    return {
+      qualifiedTable: `"${raw}"`,
+      indexName: `${raw}_enqueued_at_idx`,
+    };
+  }
+  const schema = raw.slice(0, dot);
+  const table = raw.slice(dot + 1);
+  return {
+    qualifiedTable: `"${schema}"."${table}"`,
+    indexName: `${table}_enqueued_at_idx`,
+  };
+}
+
 function toEntry(row: Record<string, unknown>): DeadLetterEvent {
   return {
     event: typeof row.event === 'string' ? JSON.parse(row.event) : (row.event as RawContractEvent),
@@ -57,6 +82,7 @@ function toEntry(row: Record<string, unknown>): DeadLetterEvent {
 export class PostgresDeadLetterQueue implements DeadLetterQueue {
   private readonly client: PostgresClient;
   private readonly table: string;
+  private readonly indexName: string;
   private readonly metrics?: DlqSizeMetrics;
   private initialized?: Promise<void>;
 
@@ -65,7 +91,9 @@ export class PostgresDeadLetterQueue implements DeadLetterQueue {
       throw new Error(`Invalid Postgres DLQ table name: ${options.tableName}`);
     }
     this.client = options.client;
-    this.table = options.tableName ?? 'dead_letter_queue';
+    const { qualifiedTable, indexName } = parseTableName(options.tableName ?? 'dead_letter_queue');
+    this.table = qualifiedTable;
+    this.indexName = indexName;
     this.metrics = options.metrics;
   }
 
@@ -82,7 +110,7 @@ export class PostgresDeadLetterQueue implements DeadLetterQueue {
         )
       `);
       await this.client.query(
-        `CREATE INDEX IF NOT EXISTS ${this.table}_enqueued_at_idx ON ${this.table} (enqueued_at)`,
+        `CREATE INDEX IF NOT EXISTS ${this.indexName} ON ${this.table} (enqueued_at)`,
       );
     })();
     return this.initialized;

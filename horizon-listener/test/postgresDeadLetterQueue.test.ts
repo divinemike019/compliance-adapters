@@ -75,3 +75,106 @@ describe('PostgresDeadLetterQueue (#1008)', () => {
     );
   });
 });
+
+describe('PostgresDeadLetterQueue schema-qualified tables (#1259)', () => {
+  it('generates a dot-free index name for a schema-qualified table', async () => {
+    const client = new FakePgClient();
+    const queue = new PostgresDeadLetterQueue({
+      client,
+      tableName: 'compliance.dead_letters',
+    });
+    await queue.enqueue(event('x'), new Error('boom'));
+
+    const createIndex = client.statements.find((s) => s.startsWith('CREATE INDEX'));
+    expect(createIndex).toBeDefined();
+    // Index name must not contain a dot.
+    const indexNameMatch = createIndex!.match(/CREATE INDEX IF NOT EXISTS (\S+) ON/);
+    expect(indexNameMatch).not.toBeNull();
+    const indexName = indexNameMatch![1];
+    expect(indexName).not.toContain('.');
+    expect(indexName).toBe('dead_letters_enqueued_at_idx');
+  });
+
+  it('quotes schema and table separately in DDL and DML', async () => {
+    const client = new FakePgClient();
+    const queue = new PostgresDeadLetterQueue({
+      client,
+      tableName: 'compliance.dead_letters',
+    });
+    await queue.enqueue(event('x'), new Error('boom'));
+
+    const qualifiedRef = '"compliance"."dead_letters"';
+    const ddlStatements = client.statements.filter(
+      (s) => s.includes('CREATE TABLE') || s.includes('CREATE INDEX') || s.includes('INSERT INTO'),
+    );
+    for (const stmt of ddlStatements) {
+      // Every statement that references the table must use the quoted form.
+      if (
+        stmt.includes('ON ') ||
+        stmt.includes('INTO ') ||
+        (stmt.includes('NOT EXISTS ') && stmt.includes('('))
+      ) {
+        expect(stmt).toContain(qualifiedRef);
+      }
+    }
+  });
+
+  it('uses unqualified quoted table name when no schema is given', async () => {
+    const client = new FakePgClient();
+    const queue = new PostgresDeadLetterQueue({
+      client,
+      tableName: 'dead_letters',
+    });
+    await queue.enqueue(event('x'), new Error('boom'));
+
+    const createTable = client.statements.find((s) => s.includes('CREATE TABLE'));
+    expect(createTable).toContain('"dead_letters"');
+    expect(createTable).not.toContain('.');
+
+    const createIndex = client.statements.find((s) => s.startsWith('CREATE INDEX'));
+    expect(createIndex).toContain('dead_letters_enqueued_at_idx');
+    expect(createIndex).not.toMatch(/dead_letters_enqueued_at_idx.*\./);
+  });
+
+  it('default table name produces valid quoted SQL', async () => {
+    const client = new FakePgClient();
+    const queue = new PostgresDeadLetterQueue({ client });
+    await queue.enqueue(event('x'), new Error('boom'));
+
+    const createTable = client.statements.find((s) => s.includes('CREATE TABLE'));
+    expect(createTable).toContain('"dead_letter_queue"');
+
+    const createIndex = client.statements.find((s) => s.startsWith('CREATE INDEX'));
+    expect(createIndex).toContain('dead_letter_queue_enqueued_at_idx');
+    expect(createIndex).toContain('ON "dead_letter_queue"');
+  });
+
+  it('rejects a table name with an embedded dot that fails identifier validation', () => {
+    const client = new FakePgClient();
+    // Two dots → not a valid schema.table pattern
+    expect(() => new PostgresDeadLetterQueue({ client, tableName: 'a.b.c' })).toThrow(
+      /Invalid Postgres DLQ table name/,
+    );
+  });
+
+  it('DML statements use the quoted schema-qualified reference', async () => {
+    const client = new FakePgClient();
+    const queue = new PostgresDeadLetterQueue({
+      client,
+      tableName: 'events.dlq',
+    });
+    await queue.enqueue(event('e1'), new Error('boom'));
+    await queue.getAll();
+    await queue.remove('e1');
+    await queue.clear();
+
+    const qualifiedRef = '"events"."dlq"';
+    const dmlStatements = client.statements.filter(
+      (s) => s.includes('INSERT') || s.includes('SELECT') || s.includes('DELETE'),
+    );
+    expect(dmlStatements.length).toBeGreaterThan(0);
+    for (const stmt of dmlStatements) {
+      expect(stmt).toContain(qualifiedRef);
+    }
+  });
+});
