@@ -71,6 +71,9 @@ export class PostgresDeadLetterQueue implements DeadLetterQueue {
 
   /** Creates the table if needed. Safe to call more than once. */
   async initialize(): Promise<void> {
+    // Build the promise only when no attempt is in flight or the last one
+    // succeeded. A rejected attempt clears the cache so the next call retries
+    // rather than replaying the original error forever.
     this.initialized ??= (async () => {
       await this.client.query(`
         CREATE TABLE IF NOT EXISTS ${this.table} (
@@ -84,7 +87,10 @@ export class PostgresDeadLetterQueue implements DeadLetterQueue {
       await this.client.query(
         `CREATE INDEX IF NOT EXISTS ${this.table}_enqueued_at_idx ON ${this.table} (enqueued_at)`,
       );
-    })();
+    })().catch((err: unknown) => {
+      this.initialized = undefined;
+      throw err;
+    });
     return this.initialized;
   }
 
