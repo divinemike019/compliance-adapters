@@ -204,7 +204,10 @@ export interface ReplayDeadLetterQueueOptions {
   queue: DeadLetterQueue;
   /** Redeliver one event; must resolve on success and reject on failure. */
   send: (event: RawContractEvent) => Promise<void>;
-  /** When true, entries are counted but never removed. */
+  /**
+   * When true, `send` is never called and nothing is removed from the queue.
+   * Use this to preview how many entries would be replayed.
+   */
   dryRun?: boolean;
   /** Maximum entries to attempt (oldest first). Defaults to all. */
   limit?: number;
@@ -220,6 +223,9 @@ export interface ReplayDeadLetterQueueResult {
 /**
  * Replays DLQ entries (oldest first) via `send`, removing each entry only
  * after a successful redelivery. Failures remain queued for a later retry.
+ *
+ * When `dryRun` is `true`, `send` is never called and the queue is left
+ * unchanged; only `attempted` is populated in the result.
  *
  * @example
  * ```ts
@@ -237,13 +243,16 @@ export async function replayDeadLetterQueue(
   const { queue, send, dryRun = false, limit } = options;
   const all = await queue.getAll();
   const entries = all.slice(0, limit ?? Number.MAX_SAFE_INTEGER);
+  if (dryRun) {
+    return { delivered: 0, failed: 0, attempted: entries.length };
+  }
   let delivered = 0;
   let failed = 0;
   for (const entry of entries) {
     try {
       await send(entry.event);
       delivered++;
-      if (!dryRun) await queue.remove(entry.event.id);
+      await queue.remove(entry.event.id);
     } catch {
       failed++;
     }
